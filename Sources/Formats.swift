@@ -15,18 +15,6 @@ private func makeTempDir() throws -> URL {
     return dir
 }
 
-/// A not-yet-existing path next to `src` named `name` (+ `ext`), numbered if taken.
-private func freshURL(nextTo src: URL, name: String, ext: String = "") -> URL {
-    var dir = src.deletingLastPathComponent()
-    if !FileManager.default.isWritableFile(atPath: dir.path) {
-        dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-    }
-    func make(_ n: String) -> URL { ext.isEmpty ? dir.appendingPathComponent(n) : dir.appendingPathComponent(n).appendingPathExtension(ext) }
-    var url = make(name), i = 2
-    while FileManager.default.fileExists(atPath: url.path) { url = make("\(name) \(i)"); i += 1 }
-    return url
-}
-
 // MARK: - Archives
 
 /// "photos.tar.gz" → "photos"
@@ -59,7 +47,7 @@ func extractArchive(_ src: URL) throws -> URL {
         return dst
     }
     // Unpack into a hidden folder beside the archive (same disk, so the final move is instant).
-    let work = src.deletingLastPathComponent().appendingPathComponent(".ezconvert-\(UUID().uuidString)")
+    let work = freshURL(nextTo: src, name: ".ezconvert-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: work) }
     do { try unpack(src, into: work) } catch {
@@ -130,6 +118,7 @@ func readTable(_ url: URL) throws -> Table {
     case "tsv": return parseDelimited(try readText(url), separator: "\t")
     case "json": return try jsonTable(try readText(url))
     case "xlsx": return try readXLSX(url)
+    case "plist": return try jsonTable(try shell("/usr/bin/plutil", ["-convert", "json", "-o", "-", url.path]))
     default: throw ConvError.failed("Can't read \(url.lastPathComponent) as a table")
     }
 }
@@ -220,6 +209,11 @@ private func looksNumeric(_ s: String) -> Bool {
     s.range(of: #"^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$"#, options: .regularExpression) != nil
 }
 
+/// Excel keeps 15 significant digits, so longer whole numbers (card, account, order numbers) must stay text.
+private func fitsExcelNumber(_ s: String) -> Bool {
+    looksNumeric(s) && (Int(s).map { $0.magnitude < 1_000_000_000_000_000 } ?? s.contains { ".eE".contains($0) })
+}
+
 /// Table → JSON list of records, header row as keys (numbers and true/false keep their types).
 func tableJSON(_ table: Table) -> String {
     guard let header = table.first else { return "[]\n" }
@@ -252,7 +246,7 @@ func writeXLSX(_ table: Table, to dst: URL) throws {
         let cells = row.enumerated().compactMap { c, v -> String? in
             guard !v.isEmpty else { return nil }
             let ref = "\(columnName(c))\(r + 1)"
-            return looksNumeric(v) && r > 0 ? "<c r=\"\(ref)\"><v>\(v)</v></c>"
+            return fitsExcelNumber(v) && r > 0 ? "<c r=\"\(ref)\"><v>\(v)</v></c>"
                 : "<c r=\"\(ref)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(xmlEscape(v))</t></is></c>"
         }
         return "<row r=\"\(r + 1)\">\(cells.joined())</row>"
@@ -333,7 +327,7 @@ func readXLSX(_ src: URL) throws -> Table {
 
 func convertTable(_ src: URL, to ext: String) throws -> URL {
     let dst = outputURL(for: src, ext: ext)
-    if src.pathExtension.lowercased() == "plist" || ext == "plist" {
+    if ext == "plist" || src.pathExtension.lowercased() == "plist" && ext == "json" {
         // Property lists convert through plutil.
         let format = ext == "plist" ? "xml1" : "json"
         try shell("/usr/bin/plutil", ["-convert", format, "-o", dst.path, src.path])

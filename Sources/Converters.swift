@@ -117,26 +117,27 @@ let progress = ProgressReporter()
 
 // MARK: - Output naming
 
-func outputURL(for src: URL, ext: String, suffix: String = "") -> URL {
+/// A not-yet-existing path next to `src` named `name` (+ `ext`), numbered if taken.
+/// Falls back to Downloads when the source's folder is read-only.
+func freshURL(nextTo src: URL, name: String, ext: String = "") -> URL {
     var dir = src.deletingLastPathComponent()
     if !FileManager.default.isWritableFile(atPath: dir.path) {
         dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
     }
-    let base = src.deletingPathExtension().lastPathComponent + suffix
-    var url = dir.appendingPathComponent(base).appendingPathExtension(ext)
-    var n = 2
-    while FileManager.default.fileExists(atPath: url.path) {
-        url = dir.appendingPathComponent("\(base) \(n)").appendingPathExtension(ext)
-        n += 1
-    }
+    func make(_ n: String) -> URL { ext.isEmpty ? dir.appendingPathComponent(n) : dir.appendingPathComponent(n).appendingPathExtension(ext) }
+    var url = make(name), i = 2
+    while FileManager.default.fileExists(atPath: url.path) { url = make("\(name) \(i)"); i += 1 }
     return url
+}
+
+func outputURL(for src: URL, ext: String, suffix: String = "") -> URL {
+    freshURL(nextTo: src, name: src.deletingPathExtension().lastPathComponent + suffix, ext: ext)
 }
 
 func outputFolder(for src: URL, suffix: String) throws -> URL {
     let dir = outputURL(for: src, ext: "", suffix: suffix)
-    let clean = URL(fileURLWithPath: String(dir.path.dropLast(dir.path.hasSuffix(".") ? 1 : 0)))
-    try FileManager.default.createDirectory(at: clean, withIntermediateDirectories: true)
-    return clean
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
 }
 
 /// Applies `f` to each file independently and collects the outputs.
@@ -214,14 +215,21 @@ let ffmpegPath: String? = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].
 let ffprobePath = ffmpegPath.map { ($0 as NSString).deletingLastPathComponent + "/ffprobe" }
 
 /// Runs ffmpeg and turns its -progress output into progress for the current file.
+/// The last argument is the output file; a failed run doesn't leave a broken one behind.
 func ffmpeg(_ args: [String]) throws {
     guard let ffmpegPath else { throw ConvError.failed("ffmpeg not found — run: brew install ffmpeg") }
     let inputs = args.indices.filter { args[$0] == "-i" && $0 + 1 < args.count }.map { args[$0 + 1] }
     let total = inputs.map(mediaDuration).reduce(0, +)
-    try shell(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-nostats", "-progress", "pipe:1"] + args) { line in
+    let output = args.last ?? ""
+    do { try shell(ffmpegPath, ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-nostats", "-progress", "pipe:1"] + args) { line in
         guard total > 0, line.hasPrefix("out_time_us="), let us = Double(line.dropFirst(12)) else { return }
         progress.report(us / 1_000_000 / total)
+    } } catch {
+        try? FileManager.default.removeItem(atPath: output)
+        throw error
     }
+    // ffmpeg exits with 0 even when it found nothing to write.
+    guard FileManager.default.fileExists(atPath: output) else { throw ConvError.failed("ffmpeg found nothing to convert") }
 }
 
 func mediaDuration(_ path: String) -> Double {
@@ -375,13 +383,17 @@ func ffConvert(ext: String, suffix: String = "", _ args: [String]) -> (URL) thro
 
 let h264 = ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]
 
+/// H.264 in yuv420p needs an even width and height; this drops the odd last column or row.
+let evenSize = "crop=trunc(iw/2)*2:trunc(ih/2)*2"
+
 func mergeVideos(_ urls: [URL]) throws -> URL {
-    let withAudio = urls.allSatisfy(hasAudioStream)
+    let hasAudio = urls.map(hasAudioStream), withAudio = hasAudio.contains(true)
     var inputs: [String] = [], filter = "", streams = ""
     for (i, u) in urls.enumerated() {
         inputs += ["-i", u.path]
         filter += "[\(i):v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v\(i)];"
-        if withAudio { filter += "[\(i):a]aresample=48000[a\(i)];" }
+        // A silent clip gets one silent sample; concat stretches it to the length of its video.
+        if withAudio { filter += hasAudio[i] ? "[\(i):a]aresample=48000[a\(i)];" : "anullsrc=r=48000,atrim=end_sample=1[a\(i)];" }
         streams += "[v\(i)]" + (withAudio ? "[a\(i)]" : "")
     }
     filter += "\(streams)concat=n=\(urls.count):v=1:a=\(withAudio ? 1 : 0)[v]" + (withAudio ? "[a]" : "")
@@ -394,16 +406,16 @@ func mergeVideos(_ urls: [URL]) throws -> URL {
 
 func compressVideo(_ height: Int, crf: Int) -> (URL) throws -> URL {
     ffConvert(ext: "mp4", suffix: " (\(height)p)",
-              ["-vf", "scale=-2:'min(\(height),ih)'", "-c:v", "libx264", "-preset", "slow", "-crf", String(crf),
+              ["-vf", "scale=-2:'trunc(min(\(height),ih)/2)*2'", "-c:v", "libx264", "-preset", "slow", "-crf", String(crf),
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
 }
 
 func videoMenu(_ urls: [URL]) -> [MenuItem] {
     var list = [
         MenuItem(group: "Convert", "arrow.triangle.2.circlepath", [
-            Action(title: "MP4", symbol: "film", run: each(ffConvert(ext: "mp4", h264))),
-            Action(title: "MOV", symbol: "film.stack", run: each(ffConvert(ext: "mov", h264))),
-            Action(title: "MKV", symbol: "shippingbox", run: each(ffConvert(ext: "mkv", h264))),
+            Action(title: "MP4", symbol: "film", run: each(ffConvert(ext: "mp4", ["-vf", evenSize] + h264))),
+            Action(title: "MOV", symbol: "film.stack", run: each(ffConvert(ext: "mov", ["-vf", evenSize] + h264))),
+            Action(title: "MKV", symbol: "shippingbox", run: each(ffConvert(ext: "mkv", ["-vf", evenSize] + h264))),
             Action(title: "WebM", symbol: "globe", run: each(ffConvert(ext: "webm",
                 ["-c:v", "libvpx-vp9", "-crf", "32", "-b:v", "0", "-row-mt", "1", "-c:a", "libopus"]))),
             Action(title: "AVI", symbol: "tv", run: each(ffConvert(ext: "avi",
@@ -428,16 +440,19 @@ func videoMenu(_ urls: [URL]) -> [MenuItem] {
                 try ffmpeg(["-i", src.path, "-an", "-c:v", "copy", dst.path])
                 return dst
             }),
-            Action(title: "Rotate", symbol: "rotate.right", run: each(ffConvert(ext: "mp4", suffix: " (rotated)", ["-vf", "transpose=1"] + h264))),
+            Action(title: "Rotate", symbol: "rotate.right", run: each(ffConvert(ext: "mp4", suffix: " (rotated)", ["-vf", "transpose=1,\(evenSize)"] + h264))),
             Action(title: "2× speed", symbol: "hare", run: each { src in
                 let dst = outputURL(for: src, ext: "mp4", suffix: " (2x)")
                 let audio = hasAudioStream(src) ? ["-filter:a", "atempo=2.0"] : []
-                try ffmpeg(["-i", src.path, "-filter:v", "setpts=0.5*PTS"] + audio + h264 + [dst.path])
+                try ffmpeg(["-i", src.path, "-filter:v", "setpts=0.5*PTS,\(evenSize)"] + audio + h264 + [dst.path])
                 return dst
             }),
         ]),
-        MenuItem(Action(title: "Thumbnail", symbol: "photo.on.rectangle", run: each(ffConvert(ext: "jpg", suffix: " (frame)",
-            ["-ss", "1", "-frames:v", "1", "-q:v", "2"])))),
+        MenuItem(Action(title: "Thumbnail", symbol: "photo.on.rectangle", run: each { src in
+            // One second in, or halfway through shorter clips.
+            let at = String(min(1, mediaDuration(src.path) / 2))
+            return try ffConvert(ext: "jpg", suffix: " (frame)", ["-ss", at, "-frames:v", "1", "-q:v", "2"])(src)
+        })),
         MenuItem(transcribeAction),
     ]
     if urls.count > 1 {
