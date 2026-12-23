@@ -433,7 +433,7 @@ struct ClaudeModel: TextModel {
     func generate(system: String, prompt: String) throws -> String {
         let body: [String: Any] = [
             "model": "claude-opus-5-5",
-            "max_tokens": 16000,
+            "max_tokens": 32000,
             "output_config": ["effort": "medium"],
             // If a safety classifier declines, the API retries on Anthropic's recommended fallback model.
             "fallbacks": "default",
@@ -457,6 +457,9 @@ struct ClaudeModel: TextModel {
             case 200:
                 if json?["stop_reason"] as? String == "refusal" {
                     throw ConvError.failed("Claude declined to process this content")
+                }
+                if json?["stop_reason"] as? String == "max_tokens" {
+                    throw ConvError.failed("Claude's answer was too long and got cut off — try a shorter lecture")
                 }
                 let blocks = json?["content"] as? [[String: Any]] ?? []
                 let text = blocks.filter { $0["type"] as? String == "text" }.compactMap { $0["text"] as? String }.joined()
